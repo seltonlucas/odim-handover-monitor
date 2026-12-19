@@ -1,4 +1,8 @@
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -122,12 +126,43 @@ class HandoverWorkflowTests(unittest.TestCase):
         configure = step("Configure SSH")
         self.assertEqual(configure["env"]["KNOWN_HOSTS"], "${{ vars.ODIM_KNOWN_HOSTS || secrets.ODIM_KNOWN_HOSTS }}")
         script = configure["run"]
-        self.assertLess(script.index('if [ -z "$KNOWN_HOSTS" ]'), script.index('printf "%s\\n" "$SSH_KEY"'))
+        self.assertLess(script.index('if [ -z "$KNOWN_HOSTS" ]'), script.index('save "$SSH_KEY"'))
         self.assertEqual(script.count("StrictHostKeyChecking yes"), 2, "the proxy and the libvirt host")
         self.assertIn("StrictHostKeyChecking accept-new", script)
         self.assertIn("UserKnownHostsFile ~/.ssh/known_hosts_cluster", script)
         for forbidden in ("StrictHostKeyChecking no", "UserKnownHostsFile /dev/null", "curl -k", "--insecure"):
             self.assertNotIn(forbidden, script)
+
+    def configure_ssh(self, home, pasted):
+        """Runs the SSH step with every multi-line setting as pasted; returns the folder it wrote."""
+        env = {"PATH": os.environ["PATH"], "HOME": home, "GITHUB_ENV": os.path.join(home, "github.env"),
+               "KNOWN_HOSTS": pasted, "SSH_KEY": pasted, "QEMU_KEY": pasted, "CLUSTER_SSH_KEY": pasted,
+               "SSH_USER": "ci", "SSH_HOST": "jump.example.invalid", "SSH_PORT": "65222", "QEMU_HOST": "192.0.2.20",
+               "QEMU_USER": "libvirt", "HM_VIM_A_IP": "192.0.2.104", "HM_VIM_B_IP": "192.0.2.106", "HM_CLUSTER_USER": "packer"}
+        subprocess.run(["bash", "-e", "-c", step("Configure SSH")["run"]], env=env, check=True)
+        return Path(home) / ".ssh"
+
+    def test_the_ssh_files_drop_the_carriage_returns_of_a_pasted_value(self):
+        """The settings page can keep CRLF line ends, and ssh cannot load a key written with them."""
+        lines = ["first line", "second line", "third line"]
+        with tempfile.TemporaryDirectory() as home:
+            folder = self.configure_ssh(home, "\r\n".join(lines) + "\r\n")
+            for name in ("known_hosts", "proxy.key", "qemu.key", "cluster.key"):
+                data = (folder / name).read_bytes()
+                self.assertNotIn(b"\r", data, name)
+                self.assertEqual([line for line in data.decode().split("\n") if line], lines, name)
+                self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600, name)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_ssh_loads_a_key_pasted_with_crlf_line_ends(self):
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", os.path.join(home, "pasted")],
+                           check=True)
+            key = Path(home, "pasted").read_text(encoding="utf-8")
+            folder = self.configure_ssh(home, key.replace("\n", "\r\n"))
+            for name in ("proxy.key", "qemu.key", "cluster.key"):
+                loaded = subprocess.run(["ssh-keygen", "-y", "-f", str(folder / name)], capture_output=True, text=True)
+                self.assertEqual(loaded.returncode, 0, name + ": " + loaded.stderr.strip())
 
     def test_check_mode_runs_only_steps_that_change_nothing(self):
         self.assertEqual([item["name"] for item in steps() if runs_in(item, "check")],
