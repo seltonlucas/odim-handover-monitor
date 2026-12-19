@@ -26,8 +26,8 @@ def build(env):
         errors.append("%s: %s" % (name, reason))
 
     mode = value("HM_MODE")
-    if mode not in ("run", "cleanup"):
-        fail("mode", "run or cleanup")
+    if mode not in ("run", "check", "cleanup"):
+        fail("mode", "run, check or cleanup")
     vims = []
     for letter in ("a", "b"):
         text = value("HM_VIM_%s" % letter.upper())
@@ -79,7 +79,7 @@ def collector_address(text, vim_ips, fail):
     try:
         interface = ipaddress.IPv4Interface(text)
     except ValueError:
-        fail("collector_address", "an IPv4 address with its prefix, such as 10.7.230.214/24")
+        fail("collector_address", "an IPv4 address with its prefix, such as 10.7.230.203/24")
         return None
     if "/" not in text or not 16 <= interface.network.prefixlen <= 30:
         fail("collector_address", "a prefix from /16 to /30")

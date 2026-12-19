@@ -1,6 +1,7 @@
 """The handover monitor: one subcommand per workflow step, sharing a state file between the steps.
 
 validate   check the inputs and write the context
+settings   name every repository setting the mode needs that is missing, without printing a value
 check      find each VIM's core, plan the gNB addresses, prove the collector address is free
 provision  add the UE's subscriber to both cores through their WebUI
 deploy     start the collector on the first VIM, and a gNB and an idle UE on each VIM
@@ -12,6 +13,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -19,9 +21,12 @@ from pathlib import Path
 
 from scripts import hm_cluster, hm_context, hm_core, hm_manifests, hm_subscriber, hm_timeline
 
-STEPS = ("validate", "check", "provision", "deploy", "handover", "collect", "cleanup")
+STEPS = ("validate", "settings", "check", "provision", "deploy", "handover", "collect", "cleanup")
 NS = hm_manifests.NAMESPACE
 SECRET_NAMES = ("UE_KEY", "UE_OPC", "WEBUI_PASSWORD")
+SSH_SETTINGS = ("PROXY_HOST", "PROXY_PORT", "PROXY_USERNAME", "SSH_PROXY_KEY", "ODIM_KNOWN_HOSTS")
+LIBVIRT_HOP = ("QEMU_HOST", "QEMU_USERNAME", "QEMU_SSH_KEY")
+HEX32 = re.compile(r"[0-9a-fA-F]{32}")
 WEBUI_USER = "admin"
 POLL_S = 0.5
 
@@ -95,6 +100,21 @@ class Monitor:
         if hm_core.neighbor_in_use(answer.stdout):
             raise MonitorError("the collector address %s answers on the LAN: choose a free address" % ip)
         self.say("collector address %s is free" % ip)
+        if self.context["mode"] == "check":
+            self.report_check()
+
+    def report_check(self):
+        rows = ["| VIM | Core namespace | AMF N2 | UPF N3 | UPF N6 | gNB N2 | gNB N3 |", "|---|---|---|---|---|---|---|"]
+        for name in self.names:
+            core, plan = self.core(name), self.state["vims"][name]["plan"]
+            rows.append("| %s | %s | %s | %s | %s | %s | %s |" % (name, core["namespace"], core["amf"]["n2"], core["upf"]["n3"],
+                                                                core["upf"]["n6"], plan["n2"], plan["n3"]))
+        text = ("## Check passed\n\nBoth clusters answered through the SSH hops and nothing was changed.\n\n" + "\n".join(rows) +
+                "\n\nCollector address %s: free.\n" % self.context["collector"]["address"])
+        self.write("summary.md", text)
+        if self.env.get("GITHUB_STEP_SUMMARY"):
+            with open(self.env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                summary.write(text)
 
     def subscribers(self, name, action, secrets):
         core = self.core(name)
@@ -327,6 +347,29 @@ def validate(args, env, out):
     return 0
 
 
+def settings(context, env, out):
+    """Name every repository setting the mode needs that is missing. The workflow hands this step one boolean per
+    setting (HM_SET_<NAME>) and the values of the UE keys only, whose shape it checks; no value is printed."""
+    present = lambda name: env.get("HM_SET_" + name) == "true"
+    problems = [name for name in SSH_SETTINGS if not present(name)]
+    if not (present("CLUSTER_SSH_KEY") or present("CLUSTER_PASSWORD")):
+        problems.append("CLUSTER_SSH_KEY or CLUSTER_PASSWORD")
+    hop = [name for name in LIBVIRT_HOP if present(name)]
+    if hop and len(hop) < len(LIBVIRT_HOP):
+        problems.extend(name + " (the libvirt hop needs all three QEMU settings)" for name in LIBVIRT_HOP if name not in hop)
+    if not present("WEBUI_PASSWORD"):
+        problems.append("WEBUI_PASSWORD")
+    if context["mode"] != "cleanup":
+        problems.extend(name + " (32 hexadecimal digits)" for name in ("UE_KEY", "UE_OPC") if not HEX32.fullmatch(env.get(name, "")))
+    if problems:
+        print("::error::missing or malformed settings: " + "; ".join(problems), file=out, flush=True)
+        return 1
+    route = "through the libvirt host" if hop else "through the jump host only"
+    login = "key" if present("CLUSTER_SSH_KEY") else "password"
+    print("settings: all present; cluster VMs reached %s, cluster login by %s" % (route, login), file=out, flush=True)
+    return 0
+
+
 def main(argv=None, env=None, clusters=None, out=None, clock=time.time, sleep=time.sleep):
     env = os.environ if env is None else env
     out = out or sys.stdout
@@ -339,6 +382,8 @@ def main(argv=None, env=None, clusters=None, out=None, clock=time.time, sleep=ti
     if args.step == "validate":
         return validate(args, env, out)
     context = json.loads(Path(args.context).read_text(encoding="utf-8"))
+    if args.step == "settings":
+        return settings(context, env, out)
     state_path = Path(args.state)
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     evidence = Path(args.evidence)

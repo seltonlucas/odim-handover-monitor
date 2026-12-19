@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: run, or cleanup to remove what an earlier run left
+        description: run, check (tests the settings and both clusters and changes nothing) or cleanup (removes what an earlier run left)
         required: true
         type: choice
-        options: [run, cleanup]
+        options: [run, check, cleanup]
         default: run
       vim_a:
         description: First VIM as name=address of its cluster VM (the UE starts here and the collector runs here)
@@ -18,9 +18,10 @@ on:
         required: true
         type: string
       collector_address:
-        description: Free LAN address of the collector with its prefix, such as 10.7.230.214/24 (not needed for cleanup)
+        description: Free LAN address of the collector with its prefix (not needed for cleanup)
         required: false
         type: string
+        default: 10.7.230.203/24
       imsi:
         description: The UE, added to both cores for the run
         required: false
@@ -79,6 +80,26 @@ jobs:
           HM_EXPERIMENT_ID: ${{ inputs.experiment_id }}
         run: >-
           python3 -m scripts.hm_run validate --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      # Only the UE keys reach this step, for their shape; every other setting arrives as a boolean.
+      - name: Check the settings
+        env:
+          UE_KEY: ${{ secrets.UE_KEY }}
+          UE_OPC: ${{ secrets.UE_OPC }}
+          HM_SET_PROXY_HOST: ${{ secrets.PROXY_HOST != '' }}
+          HM_SET_PROXY_PORT: ${{ secrets.PROXY_PORT != '' }}
+          HM_SET_PROXY_USERNAME: ${{ secrets.PROXY_USERNAME != '' }}
+          HM_SET_SSH_PROXY_KEY: ${{ secrets.SSH_PROXY_KEY != '' }}
+          HM_SET_QEMU_HOST: ${{ secrets.QEMU_HOST != '' }}
+          HM_SET_QEMU_USERNAME: ${{ secrets.QEMU_USERNAME != '' }}
+          HM_SET_QEMU_SSH_KEY: ${{ secrets.QEMU_SSH_KEY != '' }}
+          HM_SET_CLUSTER_SSH_KEY: ${{ secrets.CLUSTER_SSH_KEY != '' }}
+          HM_SET_CLUSTER_PASSWORD: ${{ secrets.CLUSTER_PASSWORD != '' }}
+          HM_SET_ODIM_KNOWN_HOSTS: ${{ vars.ODIM_KNOWN_HOSTS != '' || secrets.ODIM_KNOWN_HOSTS != '' }}
+          HM_SET_WEBUI_PASSWORD: ${{ secrets.WEBUI_PASSWORD != '' }}
+        run: >-
+          python3 -m scripts.hm_run settings --context "$RUNNER_TEMP/hm-context.json"
           --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
 
       - name: Configure SSH
@@ -153,7 +174,7 @@ jobs:
         run: sudo apt-get install -y sshpass
 
       - name: Check the clusters
-        if: inputs.mode == 'run'
+        if: inputs.mode != 'cleanup'
         timeout-minutes: 5
         env:
           SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
@@ -204,7 +225,7 @@ jobs:
           --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
 
       - name: Remove the test resources
-        if: ${{ always() && (inputs.mode == 'cleanup' || !inputs.keep_resources) }}
+        if: ${{ always() && (inputs.mode == 'cleanup' || (inputs.mode == 'run' && !inputs.keep_resources)) }}
         timeout-minutes: 10
         env:
           SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
