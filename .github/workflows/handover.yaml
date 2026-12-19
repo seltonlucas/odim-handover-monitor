@@ -1,0 +1,223 @@
+name: Monitor handover
+run-name: HO-${{ inputs.experiment_id || format('ho-{0}', github.run_id) }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: run, or cleanup to remove what an earlier run left
+        required: true
+        type: choice
+        options: [run, cleanup]
+        default: run
+      vim_a:
+        description: First VIM as name=address of its cluster VM (the UE starts here and the collector runs here)
+        required: true
+        type: string
+      vim_b:
+        description: Second VIM as name=address of its cluster VM
+        required: true
+        type: string
+      collector_address:
+        description: Free LAN address of the collector with its prefix, such as 10.7.230.214/24 (not needed for cleanup)
+        required: false
+        type: string
+      imsi:
+        description: The UE, added to both cores for the run
+        required: false
+        type: string
+        default: imsi-208930000000101
+      cycles:
+        description: Handovers between the two VIMs
+        required: false
+        type: number
+        default: 2
+      dwell_s:
+        description: Seconds the UE stays on a VIM between handovers
+        required: false
+        type: number
+        default: 30
+      keep_resources:
+        description: Leave the monitor and the subscriber in place after the run
+        required: false
+        type: boolean
+        default: false
+      cluster_user:
+        required: false
+        type: string
+        default: packer
+      experiment_id:
+        required: false
+        type: string
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: handover-monitor
+  cancel-in-progress: false
+
+jobs:
+  handover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Validate the inputs
+        env:
+          HM_MODE: ${{ inputs.mode }}
+          HM_VIM_A: ${{ inputs.vim_a }}
+          HM_VIM_B: ${{ inputs.vim_b }}
+          HM_COLLECTOR_ADDRESS: ${{ inputs.collector_address }}
+          HM_IMSI: ${{ inputs.imsi }}
+          HM_CYCLES: ${{ inputs.cycles }}
+          HM_DWELL_S: ${{ inputs.dwell_s }}
+          HM_KEEP_RESOURCES: ${{ inputs.keep_resources }}
+          HM_CLUSTER_USER: ${{ inputs.cluster_user }}
+          HM_EXPERIMENT_ID: ${{ inputs.experiment_id }}
+        run: >-
+          python3 -m scripts.hm_run validate --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Configure SSH
+        env:
+          SSH_USER: ${{ secrets.PROXY_USERNAME }}
+          SSH_KEY: ${{ secrets.SSH_PROXY_KEY }}
+          SSH_HOST: ${{ secrets.PROXY_HOST }}
+          SSH_PORT: ${{ secrets.PROXY_PORT }}
+          QEMU_USER: ${{ secrets.QEMU_USERNAME }}
+          QEMU_HOST: ${{ secrets.QEMU_HOST }}
+          QEMU_KEY: ${{ secrets.QEMU_SSH_KEY }}
+          CLUSTER_SSH_KEY: ${{ secrets.CLUSTER_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.ODIM_KNOWN_HOSTS || secrets.ODIM_KNOWN_HOSTS }}
+        run: |
+          # The WebUI password and the UE keys travel over these hops: the jump hosts must be pinned.
+          if [ -z "$KNOWN_HOSTS" ]; then
+            echo "ODIM_KNOWN_HOSTS (a repository variable or secret with the public host keys of the jump hosts) is required" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          umask 077
+          printf "%s\n" "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf "%s\n" "$SSH_KEY" > ~/.ssh/proxy.key
+          {
+            echo "Host proxy"
+            echo "  HostName $SSH_HOST"
+            echo "  User $SSH_USER"
+            echo "  Port $SSH_PORT"
+            echo "  IdentityFile ~/.ssh/proxy.key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking yes"
+          } >> ~/.ssh/config
+          via=proxy
+          if [ -n "$QEMU_HOST" ]; then
+            # The jump host forwards only to the libvirt host; the cluster VMs are one hop further.
+            printf "%s\n" "$QEMU_KEY" > ~/.ssh/qemu.key
+            {
+              echo "Host qemu"
+              echo "  HostName $QEMU_HOST"
+              echo "  User $QEMU_USER"
+              echo "  IdentityFile ~/.ssh/qemu.key"
+              echo "  IdentitiesOnly yes"
+              echo "  StrictHostKeyChecking yes"
+              echo "  ProxyJump proxy"
+            } >> ~/.ssh/config
+            via=qemu
+          fi
+          # P1 creates the cluster VMs with fresh host keys; they are reached only through the pinned hops.
+          for host in "vim-a $HM_VIM_A_IP" "vim-b $HM_VIM_B_IP"; do
+            read -r alias address <<< "$host"
+            {
+              echo "Host $alias"
+              echo "  HostName $address"
+              echo "  User $HM_CLUSTER_USER"
+              echo "  ProxyJump $via"
+              echo "  StrictHostKeyChecking accept-new"
+              echo "  UserKnownHostsFile ~/.ssh/known_hosts_cluster"
+              echo "  ControlMaster auto"
+              echo "  ControlPath ~/.ssh/cm-%C"
+              echo "  ControlPersist 600"
+              echo "  ServerAliveInterval 15"
+            } >> ~/.ssh/config
+          done
+          if [ -n "$CLUSTER_SSH_KEY" ]; then
+            printf "%s\n" "$CLUSTER_SSH_KEY" > ~/.ssh/cluster.key
+            echo "ODIM_SSH_IDENTITY=$HOME/.ssh/cluster.key" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install sshpass
+        if: env.ODIM_SSH_IDENTITY == ''
+        run: sudo apt-get install -y sshpass
+
+      - name: Check the clusters
+        if: inputs.mode == 'run'
+        timeout-minutes: 5
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+        run: >-
+          python3 -m scripts.hm_run check --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Add the subscriber
+        if: inputs.mode == 'run'
+        timeout-minutes: 5
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+          UE_KEY: ${{ secrets.UE_KEY }}
+          UE_OPC: ${{ secrets.UE_OPC }}
+          WEBUI_PASSWORD: ${{ secrets.WEBUI_PASSWORD }}
+        run: >-
+          python3 -m scripts.hm_run provision --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Deploy the monitor
+        if: inputs.mode == 'run'
+        timeout-minutes: 15
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+          UE_KEY: ${{ secrets.UE_KEY }}
+          UE_OPC: ${{ secrets.UE_OPC }}
+        run: >-
+          python3 -m scripts.hm_run deploy --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Run the handover
+        if: inputs.mode == 'run'
+        timeout-minutes: 30
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+        run: >-
+          python3 -m scripts.hm_run handover --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      # Runs after a failed handover too: the logs of a failure are the ones worth keeping.
+      - name: Collect the evidence
+        if: ${{ !cancelled() && inputs.mode == 'run' }}
+        timeout-minutes: 10
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+        run: >-
+          python3 -m scripts.hm_run collect --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Remove the test resources
+        if: ${{ always() && (inputs.mode == 'cleanup' || !inputs.keep_resources) }}
+        timeout-minutes: 10
+        env:
+          SSHPASS: ${{ secrets.CLUSTER_PASSWORD }}
+          WEBUI_PASSWORD: ${{ secrets.WEBUI_PASSWORD }}
+        run: >-
+          python3 -m scripts.hm_run cleanup --context "$RUNNER_TEMP/hm-context.json"
+          --state "$RUNNER_TEMP/hm-state.json" --evidence evidence
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handover-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 90
+          if-no-files-found: warn

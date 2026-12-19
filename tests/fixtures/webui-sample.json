@@ -1,0 +1,39 @@
+{
+ "plmnID": "20893",
+ "ueId": "imsi-208930000000001",
+ "AuthenticationSubscription": {
+  "authenticationManagementField": "8000",
+  "authenticationMethod": "5G_AKA",
+  "milenage": {"op": {"encryptionAlgorithm": 0, "encryptionKey": 0, "opValue": "00000000000000000000000000000000"}},
+  "opc": {"encryptionAlgorithm": 0, "encryptionKey": 0, "opcValue": "11111111111111111111111111111111"},
+  "permanentKey": {"encryptionAlgorithm": 0, "encryptionKey": 0, "permanentKeyValue": "22222222222222222222222222222222"},
+  "sequenceNumber": "16f3b3f70fc2"
+ },
+ "AccessAndMobilitySubscriptionData": {
+  "gpsis": ["msisdn-0900000000"],
+  "nssai": {
+   "defaultSingleNssais": [{"sst": 1, "sd": "010203"}, {"sst": 1, "sd": "112233"}],
+   "singleNssais": [{"sst": 1, "sd": "010203"}, {"sst": 1, "sd": "112233"}]
+  },
+  "subscribedUeAmbr": {"downlink": "1000 Kbps", "uplink": "1000 Kbps"}
+ },
+ "SessionManagementSubscriptionData": [
+  {
+   "singleNssai": {"sst": 1, "sd": "010203"},
+   "dnnConfigurations": {
+    "internet": {
+     "pduSessionTypes": {"defaultSessionType": "IPV4", "allowedSessionTypes": ["IPV4"]},
+     "sscModes": {"defaultSscMode": "SSC_MODE_1", "allowedSscModes": ["SSC_MODE_1"]},
+     "sessionAmbr": {"downlink": "1000 Kbps", "uplink": "1000 Kbps"},
+     "5gQosProfile": {"5qi": 9, "arp": {"priorityLevel": 8}, "priorityLevel": 8}
+    }
+   }
+  }
+ ],
+ "SmfSelectionSubscriptionData": {"subscribedSnssaiInfos": {"01010203": {"dnnInfos": [{"dnn": "internet"}]}}},
+ "AmPolicyData": {"subscCats": ["free5gc"]},
+ "SmPolicyData": {"smPolicySnssaiData": {"01010203": {"snssai": {"sst": 1, "sd": "010203"}, "smPolicyDnnData": {"internet": {"dnn": "internet"}}}}},
+ "FlowRules": [],
+ "QosFlows": [],
+ "ChargingDatas": []
+}

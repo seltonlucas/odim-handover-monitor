@@ -1,0 +1,141 @@
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+CONTEXT = '"$RUNNER_TEMP/hm-context.json"'
+STATE = '"$RUNNER_TEMP/hm-state.json"'
+
+
+def load(name):
+    document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    if True in document:  # YAML 1.1 reads the key "on" as a boolean
+        document["on"] = document.pop(True)
+    return document
+
+
+def steps():
+    return load("handover.yaml")["jobs"]["handover"]["steps"]
+
+
+def step(name):
+    found = [item for item in steps() if item.get("name") == name]
+    assert len(found) == 1, "expected one step named %r, found %d" % (name, len(found))
+    return found[0]
+
+
+def secrets_of(item):
+    return {name for value in (item.get("env") or {}).values() for name in re.findall(r"secrets\.([A-Z0-9_]+)", str(value))}
+
+
+MONITOR_STEPS = {"Validate the inputs": "validate", "Check the clusters": "check", "Add the subscriber": "provision",
+                 "Deploy the monitor": "deploy", "Run the handover": "handover", "Collect the evidence": "collect",
+                 "Remove the test resources": "cleanup"}
+
+
+class HandoverWorkflowTests(unittest.TestCase):
+    def test_it_is_started_by_hand_with_the_documented_inputs(self):
+        workflow = load("handover.yaml")
+        self.assertEqual(workflow["name"], "Monitor handover")
+        self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        shape = {name: (spec["type"], spec.get("required", False), spec.get("default")) for name, spec in inputs.items()}
+        self.assertEqual(shape, {
+            "mode": ("choice", True, "run"), "vim_a": ("string", True, None), "vim_b": ("string", True, None),
+            "collector_address": ("string", False, None), "imsi": ("string", False, "imsi-208930000000101"),
+            "cycles": ("number", False, 2), "dwell_s": ("number", False, 30), "keep_resources": ("boolean", False, False),
+            "cluster_user": ("string", False, "packer"), "experiment_id": ("string", False, None)})
+        self.assertEqual(inputs["mode"]["options"], ["run", "cleanup"])
+
+    def test_the_job_is_read_only_bounded_and_never_runs_twice_at_once(self):
+        workflow = load("handover.yaml")
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(workflow["defaults"], {"run": {"shell": "bash"}})
+        self.assertEqual(workflow["concurrency"], {"group": "handover-monitor", "cancel-in-progress": False})
+        job = workflow["jobs"]["handover"]
+        self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-latest", 60))
+        self.assertNotIn("env", job, "secrets go to the steps that need them, never to the whole job")
+
+    def test_each_monitor_step_runs_its_subcommand_with_the_shared_files(self):
+        for name, subcommand in MONITOR_STEPS.items():
+            script = " ".join(step(name)["run"].split())
+            self.assertIn("python3 -m scripts.hm_run %s --context %s --state %s --evidence evidence" % (subcommand, CONTEXT, STATE), script, name)
+
+    def test_run_scripts_read_values_from_the_environment_never_from_expressions(self):
+        for item in steps():
+            self.assertNotIn("${{", item.get("run", ""), item["name"])
+
+    def test_each_secret_reaches_only_the_steps_that_use_it(self):
+        expected = {"Add the subscriber": {"UE_KEY", "UE_OPC", "WEBUI_PASSWORD", "CLUSTER_PASSWORD"},
+                    "Deploy the monitor": {"UE_KEY", "UE_OPC", "CLUSTER_PASSWORD"},
+                    "Remove the test resources": {"WEBUI_PASSWORD", "CLUSTER_PASSWORD"},
+                    "Check the clusters": {"CLUSTER_PASSWORD"}, "Run the handover": {"CLUSTER_PASSWORD"},
+                    "Collect the evidence": {"CLUSTER_PASSWORD"},
+                    "Configure SSH": {"PROXY_USERNAME", "SSH_PROXY_KEY", "PROXY_HOST", "PROXY_PORT", "QEMU_USERNAME", "QEMU_HOST",
+                                      "QEMU_SSH_KEY", "CLUSTER_SSH_KEY", "ODIM_KNOWN_HOSTS"}}
+        for item in steps():
+            self.assertEqual(secrets_of(item), expected.get(item["name"], set()), item["name"])
+
+    def test_the_jump_hosts_are_pinned_before_any_key_is_written(self):
+        configure = step("Configure SSH")
+        self.assertEqual(configure["env"]["KNOWN_HOSTS"], "${{ vars.ODIM_KNOWN_HOSTS || secrets.ODIM_KNOWN_HOSTS }}")
+        script = configure["run"]
+        self.assertLess(script.index('if [ -z "$KNOWN_HOSTS" ]'), script.index('printf "%s\\n" "$SSH_KEY"'))
+        self.assertEqual(script.count("StrictHostKeyChecking yes"), 2, "the proxy and the libvirt host")
+        self.assertIn("StrictHostKeyChecking accept-new", script)
+        self.assertIn("UserKnownHostsFile ~/.ssh/known_hosts_cluster", script)
+        for forbidden in ("StrictHostKeyChecking no", "UserKnownHostsFile /dev/null", "curl -k", "--insecure"):
+            self.assertNotIn(forbidden, script)
+
+    def test_the_lab_steps_run_only_in_run_mode_and_the_evidence_is_always_kept(self):
+        for name in ("Check the clusters", "Add the subscriber", "Deploy the monitor", "Run the handover"):
+            self.assertEqual(step(name)["if"], "inputs.mode == 'run'", name)
+        self.assertEqual(step("Collect the evidence")["if"], "${{ !cancelled() && inputs.mode == 'run' }}")
+        self.assertEqual(step("Remove the test resources")["if"], "${{ always() && (inputs.mode == 'cleanup' || !inputs.keep_resources) }}")
+        upload = step("Upload the evidence")
+        self.assertEqual((upload["if"], upload["uses"]), ("always()", "actions/upload-artifact@v4"))
+        self.assertEqual(upload["with"], {"name": "handover-${{ github.run_id }}-${{ github.run_attempt }}", "path": "evidence/",
+                                          "retention-days": 90, "if-no-files-found": "warn"})
+
+    def test_the_step_order_follows_the_experiment(self):
+        self.assertEqual([item["name"] for item in steps()],
+                         ["Check out the repository", "Validate the inputs", "Configure SSH", "Install sshpass", "Check the clusters",
+                          "Add the subscriber", "Deploy the monitor", "Run the handover", "Collect the evidence",
+                          "Remove the test resources", "Upload the evidence"])
+
+
+class AllWorkflowsTests(unittest.TestCase):
+    PROPER_NOUNS = {"SSH", "UE", "Kubernetes", "PyYAML"}
+
+    def test_names_are_plain_sentence_case(self):
+        for path in sorted(WORKFLOWS.glob("*.yaml")):
+            for job in load(path.name)["jobs"].values():
+                for item in job["steps"]:
+                    self.assertRegex(item["name"], r"^[A-Z][a-z]+( [A-Za-z0-9]+)*$", path.name)
+                    for word in item["name"].split()[1:]:
+                        self.assertFalse(word[0].isupper() and not word.isupper() and word not in self.PROPER_NOUNS, item["name"])
+
+    def test_every_workflow_runs_bash_and_no_step_overrides_it(self):
+        for path in sorted(WORKFLOWS.glob("*.yaml")):
+            workflow = load(path.name)
+            self.assertEqual(workflow.get("defaults"), {"run": {"shell": "bash"}}, path.name)
+            for job in workflow["jobs"].values():
+                for item in job["steps"]:
+                    self.assertNotIn("shell", item, item["name"])
+
+    def test_the_offline_tests_gate_every_change_and_the_linter_is_pinned(self):
+        workflow = load("tests.yaml")
+        self.assertEqual(workflow["on"], {"pull_request": {"branches": ["main"]}, "push": {"branches": ["main"]}, "workflow_dispatch": None})
+        job = next(iter(workflow["jobs"].values()))
+        lint = next(item for item in job["steps"] if item["name"] == "Lint the workflows")
+        self.assertEqual(lint["env"]["ACTIONLINT_VERSION"], "1.7.12")
+        self.assertRegex(lint["env"]["ACTIONLINT_SHA256"], r"^[0-9a-f]{64}$")
+        self.assertIn("sha256sum --check", lint["run"])
+        self.assertTrue(any(item.get("run") == "python3 -m unittest discover -s tests -v" for item in job["steps"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
