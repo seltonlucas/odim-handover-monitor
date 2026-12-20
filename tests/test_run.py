@@ -308,5 +308,79 @@ class FailureTests(unittest.TestCase):
         self.assertIn("cycles", harness.out.getvalue())
 
 
+class CheckModeTests(unittest.TestCase):
+    def harness(self, mode):
+        harness = Harness(env={"HM_MODE": mode})
+        self.addCleanup(harness.close)
+        self.assertEqual(harness.run("validate"), 0)
+        self.assertEqual(harness.run("check"), 0, harness.out.getvalue())
+        return harness
+
+    def test_check_mode_reports_the_cores_the_plan_and_the_collector_and_changes_nothing(self):
+        harness = self.harness("check")
+        text = harness.summary.read_text()
+        for value in ("| cp |", "| ho |", "10.100.50.249", "10.7.230.220", "10.100.51.250/29", "10.7.230.214/24", "free"):
+            self.assertIn(value, text)
+        self.assertEqual((harness.evidence / "summary.md").read_text(), text)
+        self.assertEqual(harness.lab.applied, {"cp": [], "ho": []})
+        self.assertEqual((harness.lab.namespace, harness.lab.subscribers), ({"cp": False, "ho": False}, {"cp": set(), "ho": set()}))
+
+    def test_a_run_leaves_the_job_summary_to_the_collect_step(self):
+        self.assertFalse(self.harness("run").summary.exists())
+
+
+PRESENT = {"HM_SET_" + name: "true" for name in ("PROXY_HOST", "PROXY_PORT", "PROXY_USERNAME", "SSH_PROXY_KEY", "ODIM_KNOWN_HOSTS",
+                                                 "CLUSTER_SSH_KEY", "WEBUI_PASSWORD")}
+
+
+class SettingsTests(unittest.TestCase):
+    def check(self, mode="run", **env):
+        harness = Harness(env={"HM_MODE": mode})
+        self.addCleanup(harness.close)
+        self.assertEqual(harness.run("validate"), 0)
+        code = harness.run("settings", **dict(dict(PRESENT, UE_KEY=KEY, UE_OPC=OPC), **env))
+        return code, harness.out.getvalue(), harness
+
+    def test_a_complete_set_passes_without_reaching_a_cluster(self):
+        code, text, harness = self.check()
+        self.assertEqual(code, 0, text)
+        self.assertIn("settings: all present", text)
+        self.assertEqual(harness.lab.calls, [])
+
+    def test_each_missing_setting_is_named(self):
+        code, text, _ = self.check(HM_SET_PROXY_HOST="false", HM_SET_CLUSTER_SSH_KEY="false", HM_SET_WEBUI_PASSWORD="")
+        self.assertEqual(code, 1)
+        for name in ("PROXY_HOST", "CLUSTER_SSH_KEY or CLUSTER_PASSWORD", "WEBUI_PASSWORD"):
+            self.assertIn(name, text)
+        self.assertNotIn("PROXY_PORT", text)
+
+    def test_a_cluster_password_can_stand_in_for_the_cluster_key(self):
+        code, text, _ = self.check(HM_SET_CLUSTER_SSH_KEY="false", HM_SET_CLUSTER_PASSWORD="true")
+        self.assertEqual(code, 0, text)
+
+    def test_the_ue_keys_need_32_hexadecimal_digits_and_are_never_printed(self):
+        for key, opc in ((KEY[:-1] + "z", OPC), (KEY, OPC + "\n"), (KEY, " " + OPC[1:]), ("", OPC)):
+            with self.subTest(key=key, opc=opc):
+                code, text, _ = self.check(UE_KEY=key, UE_OPC=opc)
+                self.assertEqual(code, 1)
+                self.assertIn("32 hexadecimal digits", text)
+                self.assertFalse(KEY[:20] in text or OPC[:20] in text, "a key reached the log")
+
+    def test_the_libvirt_hop_needs_all_three_settings_or_none(self):
+        code, text, _ = self.check(HM_SET_QEMU_HOST="true", HM_SET_QEMU_USERNAME="true")
+        self.assertEqual(code, 1)
+        self.assertIn("QEMU_SSH_KEY", text)
+        code, text, _ = self.check(HM_SET_QEMU_HOST="true", HM_SET_QEMU_USERNAME="true", HM_SET_QEMU_SSH_KEY="true")
+        self.assertEqual(code, 0, text)
+        self.assertIn("through the libvirt host", text)
+
+    def test_cleanup_needs_the_webui_password_but_not_the_ue_keys(self):
+        code, text, _ = self.check(mode="cleanup", UE_KEY="", UE_OPC="")
+        self.assertEqual(code, 0, text)
+        code, text, _ = self.check(mode="cleanup", UE_KEY="", UE_OPC="", HM_SET_WEBUI_PASSWORD="false")
+        self.assertEqual(code, 1)
+        self.assertIn("WEBUI_PASSWORD", text)
+
+
 if __name__ == "__main__":
     unittest.main()

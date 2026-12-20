@@ -1,4 +1,8 @@
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -27,11 +31,36 @@ def step(name):
     return found[0]
 
 
+VALUE = re.compile(r"^\$\{\{ (?:vars\.[A-Z0-9_]+ \|\| )?secrets\.([A-Z0-9_]+) \}\}$")
+PRESENCE = re.compile(r"^\$\{\{ (?:vars\.([A-Z0-9_]+) != '' \|\| )?secrets\.([A-Z0-9_]+) != '' \}\}$")
+
+
 def secrets_of(item):
-    return {name for value in (item.get("env") or {}).values() for name in re.findall(r"secrets\.([A-Z0-9_]+)", str(value))}
+    """The secrets whose values reach a step. A presence test hands the step a boolean, never the value."""
+    names = set()
+    for value in (item.get("env") or {}).values():
+        text = str(value)
+        if "secrets." not in text or PRESENCE.match(text):
+            continue
+        match = VALUE.match(text)
+        assert match, "a secret used in an unexpected form: " + text
+        names.add(match.group(1))
+    return names
 
 
-MONITOR_STEPS = {"Validate the inputs": "validate", "Check the clusters": "check", "Add the subscriber": "provision",
+def runs_in(item, mode, keep=False):
+    """Whether a step runs for a mode, reading its condition with the job's status functions true."""
+    condition = str(item.get("if", "success()")).replace("${{", "").replace("}}", "")
+    condition = re.sub(r"env\.[A-Z_]+ == ''", "True", condition)
+    for old, new in (("always()", "True"), ("!cancelled()", "True"), ("success()", "True"), ("inputs.mode", repr(mode)),
+                     ("!inputs.keep_resources", repr(not keep)), ("&&", " and "), ("||", " or ")):
+        condition = condition.replace(old, new)
+    assert "!" not in condition.replace("!=", ""), condition
+    return eval(condition, {"__builtins__": {}})
+
+
+MONITOR_STEPS = {"Validate the inputs": "validate", "Check the settings": "settings", "Check the clusters": "check",
+                 "Add the subscriber": "provision",
                  "Deploy the monitor": "deploy", "Run the handover": "handover", "Collect the evidence": "collect",
                  "Remove the test resources": "cleanup"}
 
@@ -45,10 +74,10 @@ class HandoverWorkflowTests(unittest.TestCase):
         shape = {name: (spec["type"], spec.get("required", False), spec.get("default")) for name, spec in inputs.items()}
         self.assertEqual(shape, {
             "mode": ("choice", True, "run"), "vim_a": ("string", True, None), "vim_b": ("string", True, None),
-            "collector_address": ("string", False, None), "imsi": ("string", False, "imsi-208930000000101"),
+            "collector_address": ("string", False, "10.7.230.203/24"), "imsi": ("string", False, "imsi-208930000000101"),
             "cycles": ("number", False, 2), "dwell_s": ("number", False, 30), "keep_resources": ("boolean", False, False),
             "cluster_user": ("string", False, "packer"), "experiment_id": ("string", False, None)})
-        self.assertEqual(inputs["mode"]["options"], ["run", "cleanup"])
+        self.assertEqual(inputs["mode"]["options"], ["run", "check", "cleanup"])
 
     def test_the_job_is_read_only_bounded_and_never_runs_twice_at_once(self):
         workflow = load("handover.yaml")
@@ -72,6 +101,7 @@ class HandoverWorkflowTests(unittest.TestCase):
         expected = {"Add the subscriber": {"UE_KEY", "UE_OPC", "WEBUI_PASSWORD", "CLUSTER_PASSWORD"},
                     "Deploy the monitor": {"UE_KEY", "UE_OPC", "CLUSTER_PASSWORD"},
                     "Remove the test resources": {"WEBUI_PASSWORD", "CLUSTER_PASSWORD"},
+                    "Check the settings": {"UE_KEY", "UE_OPC"},
                     "Check the clusters": {"CLUSTER_PASSWORD"}, "Run the handover": {"CLUSTER_PASSWORD"},
                     "Collect the evidence": {"CLUSTER_PASSWORD"},
                     "Configure SSH": {"PROXY_USERNAME", "SSH_PROXY_KEY", "PROXY_HOST", "PROXY_PORT", "QEMU_USERNAME", "QEMU_HOST",
@@ -79,22 +109,81 @@ class HandoverWorkflowTests(unittest.TestCase):
         for item in steps():
             self.assertEqual(secrets_of(item), expected.get(item["name"], set()), item["name"])
 
+    def test_the_settings_step_tests_every_other_setting_for_presence_only(self):
+        tested = {}
+        for key, value in step("Check the settings")["env"].items():
+            match = PRESENCE.match(str(value))
+            if match:
+                self.assertEqual(key, "HM_SET_" + match.group(2))
+                self.assertIn(match.group(1), (None, match.group(2)))
+                tested[match.group(2)] = value
+        used = set().union(*(secrets_of(item) for item in steps() if item["name"] != "Check the settings"))
+        self.assertEqual(set(tested), used - {"UE_KEY", "UE_OPC"}, "a secret the run uses is not checked")
+        self.assertEqual(tested["ODIM_KNOWN_HOSTS"], "${{ vars.ODIM_KNOWN_HOSTS != '' || secrets.ODIM_KNOWN_HOSTS != '' }}")
+        self.assertNotIn("if", step("Check the settings"), "every mode needs its settings")
+
     def test_the_jump_hosts_are_pinned_before_any_key_is_written(self):
         configure = step("Configure SSH")
         self.assertEqual(configure["env"]["KNOWN_HOSTS"], "${{ vars.ODIM_KNOWN_HOSTS || secrets.ODIM_KNOWN_HOSTS }}")
         script = configure["run"]
-        self.assertLess(script.index('if [ -z "$KNOWN_HOSTS" ]'), script.index('printf "%s\\n" "$SSH_KEY"'))
+        self.assertLess(script.index('if [ -z "$KNOWN_HOSTS" ]'), script.index('save "$SSH_KEY"'))
         self.assertEqual(script.count("StrictHostKeyChecking yes"), 2, "the proxy and the libvirt host")
         self.assertIn("StrictHostKeyChecking accept-new", script)
         self.assertIn("UserKnownHostsFile ~/.ssh/known_hosts_cluster", script)
         for forbidden in ("StrictHostKeyChecking no", "UserKnownHostsFile /dev/null", "curl -k", "--insecure"):
             self.assertNotIn(forbidden, script)
 
-    def test_the_lab_steps_run_only_in_run_mode_and_the_evidence_is_always_kept(self):
-        for name in ("Check the clusters", "Add the subscriber", "Deploy the monitor", "Run the handover"):
-            self.assertEqual(step(name)["if"], "inputs.mode == 'run'", name)
+    def configure_ssh(self, home, pasted):
+        """Runs the SSH step with every multi-line setting as pasted; returns the folder it wrote."""
+        env = {"PATH": os.environ["PATH"], "HOME": home, "GITHUB_ENV": os.path.join(home, "github.env"),
+               "KNOWN_HOSTS": pasted, "SSH_KEY": pasted, "QEMU_KEY": pasted, "CLUSTER_SSH_KEY": pasted,
+               "SSH_USER": "ci", "SSH_HOST": "jump.example.invalid", "SSH_PORT": "65222", "QEMU_HOST": "192.0.2.20",
+               "QEMU_USER": "libvirt", "HM_VIM_A_IP": "192.0.2.104", "HM_VIM_B_IP": "192.0.2.106", "HM_CLUSTER_USER": "packer"}
+        subprocess.run(["bash", "-e", "-c", step("Configure SSH")["run"]], env=env, check=True)
+        return Path(home) / ".ssh"
+
+    def test_the_ssh_files_drop_the_carriage_returns_of_a_pasted_value(self):
+        """The settings page can keep CRLF line ends, and ssh cannot load a key written with them."""
+        lines = ["first line", "second line", "third line"]
+        with tempfile.TemporaryDirectory() as home:
+            folder = self.configure_ssh(home, "\r\n".join(lines) + "\r\n")
+            for name in ("known_hosts", "proxy.key", "qemu.key", "cluster.key"):
+                data = (folder / name).read_bytes()
+                self.assertNotIn(b"\r", data, name)
+                self.assertEqual([line for line in data.decode().split("\n") if line], lines, name)
+                self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600, name)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_ssh_loads_a_key_pasted_with_crlf_line_ends(self):
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", os.path.join(home, "pasted")],
+                           check=True)
+            key = Path(home, "pasted").read_text(encoding="utf-8")
+            folder = self.configure_ssh(home, key.replace("\n", "\r\n"))
+            for name in ("proxy.key", "qemu.key", "cluster.key"):
+                loaded = subprocess.run(["ssh-keygen", "-y", "-f", str(folder / name)], capture_output=True, text=True)
+                self.assertEqual(loaded.returncode, 0, name + ": " + loaded.stderr.strip())
+
+    def test_check_mode_runs_only_steps_that_change_nothing(self):
+        self.assertEqual([item["name"] for item in steps() if runs_in(item, "check")],
+                         ["Check out the repository", "Validate the inputs", "Check the settings", "Configure SSH", "Install sshpass",
+                          "Check the clusters", "Upload the evidence"])
+
+    def test_cleanup_mode_runs_only_the_removal(self):
+        self.assertEqual([item["name"] for item in steps() if runs_in(item, "cleanup")],
+                         ["Check out the repository", "Validate the inputs", "Check the settings", "Configure SSH", "Install sshpass",
+                          "Remove the test resources", "Upload the evidence"])
+
+    def test_a_run_runs_every_step_and_keeps_the_resources_on_request(self):
+        everything = [item["name"] for item in steps()]
+        self.assertEqual([item["name"] for item in steps() if runs_in(item, "run")], everything)
+        kept = [item["name"] for item in steps() if runs_in(item, "run", keep=True)]
+        self.assertEqual(kept, [name for name in everything if name != "Remove the test resources"])
+
+    def test_the_evidence_is_collected_and_the_resources_removed_after_a_failure_too(self):
         self.assertEqual(step("Collect the evidence")["if"], "${{ !cancelled() && inputs.mode == 'run' }}")
-        self.assertEqual(step("Remove the test resources")["if"], "${{ always() && (inputs.mode == 'cleanup' || !inputs.keep_resources) }}")
+        self.assertEqual(step("Remove the test resources")["if"],
+                         "${{ always() && (inputs.mode == 'cleanup' || (inputs.mode == 'run' && !inputs.keep_resources)) }}")
         upload = step("Upload the evidence")
         self.assertEqual((upload["if"], upload["uses"]), ("always()", "actions/upload-artifact@v4"))
         self.assertEqual(upload["with"], {"name": "handover-${{ github.run_id }}-${{ github.run_attempt }}", "path": "evidence/",
@@ -102,7 +191,8 @@ class HandoverWorkflowTests(unittest.TestCase):
 
     def test_the_step_order_follows_the_experiment(self):
         self.assertEqual([item["name"] for item in steps()],
-                         ["Check out the repository", "Validate the inputs", "Configure SSH", "Install sshpass", "Check the clusters",
+                         ["Check out the repository", "Validate the inputs", "Check the settings", "Configure SSH", "Install sshpass",
+                          "Check the clusters",
                           "Add the subscriber", "Deploy the monitor", "Run the handover", "Collect the evidence",
                           "Remove the test resources", "Upload the evidence"])
 

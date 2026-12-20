@@ -28,10 +28,9 @@ flowchart LR
 ## Quick start
 
 1. Create the settings of [secrets and variables](docs/run.md#secrets-and-variables).
-2. Choose a free LAN address for the collector ([addresses](docs/run.md#addresses)).
-3. Start `Monitor handover` with `vim_a`, `vim_b` and `collector_address` ([inputs](docs/run.md#inputs)).
-4. Follow the reports in the log of `Run the handover`. The job summary shows the timeline.
-5. Download the artifact `handover-<run id>-<attempt>` ([evidence](docs/run.md#evidence)).
+2. Start `Monitor handover` with `mode` set to `check` and the two VIMs in `vim_a` and `vim_b` ([inputs](docs/run.md#inputs)). It tests the settings, the SSH hops and both clusters and changes nothing ([check mode](docs/run.md#check-mode)).
+3. Start it again with `mode` set to `run`. Follow the reports in the log of `Run the handover`. The job summary shows the timeline.
+4. Download the artifact `handover-<run id>-<attempt>` ([evidence](docs/run.md#evidence)).
 
 ## Documentation
 

@@ -45,6 +45,11 @@ class ContextTests(unittest.TestCase):
         context = hm_context.build({"HM_MODE": "cleanup", "HM_VIM_A": "cp=10.7.230.104", "HM_VIM_B": "ho=10.7.230.106"})
         self.assertEqual((context["mode"], context["collector"]), ("cleanup", None))
 
+    def test_check_mode_needs_the_collector_like_a_run(self):
+        self.assertEqual(hm_context.build(dict(VALID, HM_MODE="check"))["mode"], "check")
+        with self.assertRaisesRegex(hm_context.ContextError, "collector_address"):
+            hm_context.build(dict(VALID, HM_MODE="check", HM_COLLECTOR_ADDRESS=""))
+
     def test_only_validated_values_are_exported_to_later_steps(self):
         lines = hm_context.exports(hm_context.build(VALID))
         self.assertEqual(lines, ["HM_VIM_A_IP=10.7.230.104", "HM_VIM_B_IP=10.7.230.106", "HM_CLUSTER_USER=packer"])
