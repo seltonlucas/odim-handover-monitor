@@ -125,5 +125,7 @@ def plan_gnb(core, used):
 
 
 def neighbor_in_use(text):
-    """True when `ip neigh show <address>` shows a link-layer answer, that is, some host owns the address."""
-    return any(" lladdr " in line for line in text.splitlines())
+    """True when the probe saw an owner: a ping reply, or a neighbour entry confirmed by a fresh ARP answer. The probe
+    flushes the entry first, so a STALE entry, or one the kernel is still checking (DELAY, PROBE), is not an answer."""
+    lines = text.splitlines()
+    return "ping answered" in lines or any(" lladdr " in line and line.split()[-1] in ("REACHABLE", "PERMANENT") for line in lines)
