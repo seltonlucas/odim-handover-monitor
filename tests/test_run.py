@@ -49,6 +49,7 @@ class FakeLab:
         self.active = None
         self.next_report = None
         self.neighbour = ""
+        self.forwarding = {"cp": "1", "ho": "1"}
         self.offset_s = 0.25
 
     def advance(self):
@@ -91,7 +92,7 @@ class FakeCluster:
         self.lab.clock.now += 0.2
         self.lab.advance()
         self.lab.calls.append((self.name, command, input))
-        if command.startswith("ping"):
+        if "ping" in command:
             return self.done(self.lab.neighbour)
         if command.startswith("curl"):
             return self.done('{"ok": true}') if self.lab.namespace["cp"] and self.name == "ho" else self.done("", 7)
@@ -123,6 +124,11 @@ class FakeCluster:
             self.lab.namespace[self.name] = False
             self.lab.active = None if self.lab.active == self.name else self.lab.active
             return self.done("deleted")
+        if "exec" in args and "/proc/sys/net/ipv4/ip_forward" in args:
+            upf = next(item for item in document["pods"]["items"] if item["metadata"]["labels"].get("nf") == "upf")
+            assert args[args.index("exec") + 1] == upf["metadata"]["name"], args
+            assert args[args.index("-n") + 1] == upf["metadata"]["namespace"], args
+            return self.done(self.lab.forwarding[self.name] + "\n")
         if "python3" in args and "-" in args and "exec" in args:
             return self.done("noise\n" + json.dumps(self.lab.subscriber_program(self.name, input)) + "\n")
         if "jsonpath={.spec.clusterIP}" in args:
@@ -273,6 +279,20 @@ class FailureTests(unittest.TestCase):
         harness = self.harness(neighbour="10.7.230.214 dev ens3 lladdr 52:54:00:12:34:56 REACHABLE\n")
         self.assertEqual(harness.run("check"), 1)
         self.assertIn("10.7.230.214", harness.out.getvalue())
+
+    def test_the_address_probe_asks_afresh_instead_of_trusting_the_neighbour_cache(self):
+        harness = self.harness(neighbour="10.7.230.214 dev ens3 lladdr 52:54:00:12:34:56 STALE\n")
+        self.assertEqual(harness.run("check"), 0, harness.out.getvalue())
+        probe = harness.calls("ho", "ping")[0][1]
+        self.assertLess(probe.index("ip neigh flush to 10.7.230.214"), probe.index("ping "))
+
+    def test_a_upf_that_does_not_forward_stops_the_check_before_any_change(self):
+        harness = self.harness(forwarding={"cp": "1", "ho": "0"})
+        self.assertEqual(harness.run("check"), 1)
+        out = harness.out.getvalue()
+        self.assertIn("ho: the UPF does not forward IPv4", out)
+        self.assertNotIn("cp: the UPF", out)
+        self.assertEqual(harness.lab.applied, {"cp": [], "ho": []})
 
     def test_an_existing_subscriber_stops_the_provisioning_and_keeps_what_was_created(self):
         harness = self.harness()

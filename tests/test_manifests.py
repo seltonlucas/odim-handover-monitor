@@ -148,7 +148,14 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(by_kind(objects, "ConfigMap", "hm-collector")["data"], {"collector.py": "SOURCE"})
         container = pod_spec(deployment)["containers"][0]
         self.assertEqual(container["command"], ["python3", "/app/collector.py", "serve", "--port", "8080", "--out", "/data/records.jsonl"])
-        self.assertEqual(container["readinessProbe"]["httpGet"], {"path": "/healthz", "port": 8080})
+        # The kubelet probes from the node's own address, which an ipvlan child cannot answer: the reply leaves
+        # through the LAN interface. The probe therefore runs inside the pod, on the loopback address.
+        probe = container["readinessProbe"]
+        self.assertNotIn("httpGet", probe)
+        self.assertNotIn("tcpSocket", probe)
+        self.assertEqual(probe["exec"]["command"][:2], ["python3", "-c"])
+        self.assertIn("http://127.0.0.1:8080/healthz", probe["exec"]["command"][2])
+        self.assertNotIn("livenessProbe", container)
         volumes = {volume["name"]: volume for volume in pod_spec(deployment)["volumes"]}
         self.assertEqual(volumes["data"], {"name": "data", "emptyDir": {}})
 

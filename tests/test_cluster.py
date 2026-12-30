@@ -17,6 +17,18 @@ class Recorder:
         return self.result
 
 
+class Sequence(Recorder):
+    """Answers each call with the next result."""
+
+    def __init__(self, results):
+        super().__init__()
+        self.results = list(results)
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return self.results.pop(0)
+
+
 class SshCommandTests(unittest.TestCase):
     def test_a_key_is_preferred_then_a_password_then_the_agent(self):
         self.assertEqual(hm_cluster.ssh_command("vim-a", {"ODIM_SSH_IDENTITY": "/k", "SSHPASS": "x"}),
@@ -45,6 +57,33 @@ class ClusterTests(unittest.TestCase):
         cluster = hm_cluster.Cluster("cp", "vim-a", run=Recorder(raise_timeout=True), env={})
         with self.assertRaisesRegex(hm_cluster.RemoteError, "no answer within 7 s"):
             cluster.sh("true", timeout=7)
+
+    def test_a_connection_lost_before_the_command_started_is_tried_again(self):
+        """The runner reaches the VMs through two jump hosts, and a hop sometimes drops a new connection before the SSH
+        banner. The command never ran then, so trying again is safe."""
+        lost = subprocess.CompletedProcess([], 255, "", "Connection timed out during banner exchange\r\nConnection to UNKNOWN port 65535 timed out")
+        run = Sequence([lost, lost, subprocess.CompletedProcess([], 0, "ok", "")])
+        waits = []
+        cluster = hm_cluster.Cluster("cp", "vim-a", run=run, env={}, sleep=waits.append)
+        self.assertEqual(cluster.sh("true").stdout, "ok")
+        self.assertEqual((len(run.calls), waits), (3, [5, 5]))
+
+    def test_the_retries_end_and_the_last_error_is_reported(self):
+        lost = subprocess.CompletedProcess([], 255, "", "kex_exchange_identification: Connection closed by remote host")
+        run = Sequence([lost] * 5)
+        cluster = hm_cluster.Cluster("cp", "vim-a", run=run, env={}, sleep=lambda seconds: None)
+        with self.assertRaisesRegex(hm_cluster.RemoteError, "^cp: exit 255: .*kex_exchange_identification"):
+            cluster.sh("true")
+        self.assertEqual(len(run.calls), 3)
+
+    def test_a_command_that_ran_is_never_repeated(self):
+        for result in (subprocess.CompletedProcess([], 255, "", "error: exit status 255 from the command itself"),
+                       subprocess.CompletedProcess([], 1, "", "Connection timed out during banner exchange")):
+            with self.subTest(stderr=result.stderr):
+                run = Sequence([result, subprocess.CompletedProcess([], 0, "ok", "")])
+                cluster = hm_cluster.Cluster("cp", "vim-a", run=run, env={}, sleep=lambda seconds: None)
+                self.assertEqual(cluster.sh("apply", check=False).returncode, result.returncode)
+                self.assertEqual(len(run.calls), 1)
 
     def test_get_json_bounds_the_request_and_parses_the_answer(self):
         run = Recorder(stdout='{"items": []}')

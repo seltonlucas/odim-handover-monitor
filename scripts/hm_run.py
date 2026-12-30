@@ -87,6 +87,12 @@ class Monitor:
                 raise MonitorError("%s: namespace %s is left from an earlier run: run the workflow with mode cleanup first" % (name, NS))
             if ipaddress.IPv4Address(core["upf"]["n6"]) not in ipaddress.IPv4Interface(collector["address"]).network:
                 raise MonitorError("%s: the UPF N6 address %s is outside the collector subnet %s" % (name, core["upf"]["n6"], collector["address"]))
+            # The reports leave the core through the UPF: without IPv4 forwarding in its pod, no report can arrive.
+            forwarding = self.clusters[name].kubectl("-n", core["namespace"], "exec", core["upf"]["pod"], "--",
+                                      "cat", "/proc/sys/net/ipv4/ip_forward", check=False).stdout.strip()
+            if forwarding != "1":
+                raise MonitorError("%s: the UPF does not forward IPv4 (net.ipv4.ip_forward is %r in pod %s), so no UE traffic "
+                                   "leaves the core: enable forwarding in the core first" % (name, forwarding, core["upf"]["pod"]))
             used = hm_core.used_addresses(pods)
             if collector["ip"] in used:
                 raise MonitorError("%s: a pod already holds the collector address %s" % (name, collector["ip"]))
@@ -96,7 +102,10 @@ class Monitor:
             self.say("%s: core %s, AMF %s, UPF N3 %s N6 %s, gNB N2 %s N3 %s" % (name, core["namespace"], core["amf"]["n2"], core["upf"]["n3"],
                                                                               core["upf"]["n6"], plan["n2"], plan["n3"]))
         ip = collector["ip"]
-        answer = self.clusters[self.names[1]].sh("ping -c 2 -W 1 %s > /dev/null 2>&1; ip neigh show %s" % (ip, ip), check=False)
+        # Flushed first: the entry an earlier run left behind would otherwise look like an owner.
+        answer = self.clusters[self.names[1]].sh(
+            "sudo -n ip neigh flush to %s > /dev/null 2>&1; if ping -c 2 -W 1 %s > /dev/null 2>&1; then echo 'ping answered'; fi; "
+            "ip neigh show %s" % (ip, ip, ip), check=False)
         if hm_core.neighbor_in_use(answer.stdout):
             raise MonitorError("the collector address %s answers on the LAN: choose a free address" % ip)
         self.say("collector address %s is free" % ip)

@@ -94,9 +94,15 @@ class AddressPlanTests(unittest.TestCase):
 
 
 class NeighbourTests(unittest.TestCase):
-    def test_an_address_with_a_link_layer_answer_is_in_use(self):
+    def test_an_address_with_a_fresh_link_layer_answer_or_a_ping_reply_is_in_use(self):
+        """The probe flushes the entry first, so only an answer to this probe counts: an entry left by an earlier
+        run (STALE, then DELAY or PROBE while the kernel checks it) does not."""
         for text, expected in (("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc REACHABLE\n", True),
-                               ("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc STALE\n", True),
+                               ("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc PERMANENT\n", True),
+                               ("ping answered\n10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc DELAY\n", True),
+                               ("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc STALE\n", False),
+                               ("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc DELAY\n", False),
+                               ("10.7.230.214 dev ens3 lladdr 52:54:00:aa:bb:cc PROBE\n", False),
                                ("10.7.230.214 dev ens3 FAILED\n", False),
                                ("10.7.230.214 dev ens3 INCOMPLETE\n", False),
                                ("", False)):

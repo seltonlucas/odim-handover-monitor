@@ -59,6 +59,9 @@ def deployment(name, spec, networks=None):
             "spec": {"replicas": 1, "strategy": {"type": "Recreate"}, "selector": {"matchLabels": {"app": name}}, "template": template}}
 
 
+HEALTH_CHECK = "import urllib.request; urllib.request.urlopen('http://127.0.0.1:%d/healthz', timeout=2)"
+
+
 def net_admin():
     return {"capabilities": {"add": ["NET_ADMIN"]}}
 
@@ -81,7 +84,10 @@ def collector_objects(address, master, source):
     container = {"name": "collector", "image": IMAGES["python"],
                  "command": ["python3", "/app/collector.py", "serve", "--port", str(COLLECTOR_PORT), "--out", "/data/records.jsonl"],
                  "ports": [{"name": "http", "containerPort": COLLECTOR_PORT, "protocol": "TCP"}],
-                 "readinessProbe": {"httpGet": {"path": "/healthz", "port": COLLECTOR_PORT}, "periodSeconds": 2},
+                 # Probed inside the pod: the kubelet connects from the node's address, and the reply would leave
+                 # through the LAN interface, an ipvlan child that cannot reach its parent's address.
+                 "readinessProbe": {"exec": {"command": ["python3", "-c", HEALTH_CHECK % COLLECTOR_PORT]}, "periodSeconds": 2,
+                                    "timeoutSeconds": 3},
                  "volumeMounts": [{"name": "app", "mountPath": "/app"}, {"name": "data", "mountPath": "/data"}]}
     spec = {"containers": [container],
             "volumes": [{"name": "app", "configMap": {"name": "hm-collector"}}, {"name": "data", "emptyDir": {}}]}
